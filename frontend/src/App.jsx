@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from "react";
 import QaPlayground from "./components/QaPlayground.jsx";
-import BenchmarksTab from "./components/BenchmarksTab.jsx";
 import ConnectModal from "./components/ConnectModal.jsx";
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState("qa");
   const [apiUrl, setApiUrl] = useState(
     () => localStorage.getItem("indicqa_api_url") || "http://localhost:8000"
   );
@@ -14,7 +12,7 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     fetch(`${apiUrl}/api/health`, { signal: AbortSignal.timeout(2500) })
-      .then((res) => res.ok && res.json())
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled) {
           setIsLive(Boolean(data && data.status === "ok"));
@@ -30,66 +28,24 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="topbar-left">
-            <div className="brand-mark" aria-hidden="true">
-              अ
-            </div>
-            <div>
-              <h1 className="brand-title">IndicQA</h1>
-              <p className="brand-subtitle">Hybrid RAG for 11 Indic Languages</p>
-            </div>
-          </div>
+      <header className="masthead">
+        <div className="masthead-inner">
+          <h1 className="wordmark">IndicQA</h1>
 
-          <div className="topbar-right">
-            <nav className="topbar-nav" role="tablist" aria-label="Primary navigation">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "qa"}
-                className={`nav-tab ${activeTab === "qa" ? "active" : ""}`}
-                onClick={() => setActiveTab("qa")}
-              >
-                QA Playground
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "benchmarks"}
-                className={`nav-tab ${activeTab === "benchmarks" ? "active" : ""}`}
-                onClick={() => setActiveTab("benchmarks")}
-              >
-                Benchmarks
-              </button>
-            </nav>
-
-            <div className="header-actions">
-              <div
-                className={`status-pill ${isLive ? "connected" : ""}`}
-                title={isLive ? `Connected to ${apiUrl}` : "Backend not connected"}
-              >
-                <span className="status-dot" />
-                <span>{isLive ? "Connected" : "Disconnected"}</span>
-              </div>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => setShowModal(true)}
-              >
-                Connect Model
-              </button>
-            </div>
-          </div>
+          <button
+            type="button"
+            className="conn-link"
+            onClick={() => setShowModal(true)}
+            title={isLive ? `Connected to ${apiUrl}` : "Backend disconnected"}
+          >
+            <span className={`conn-dot ${isLive ? "online" : ""}`} />
+            <span>Connection</span>
+          </button>
         </div>
       </header>
 
       <main className="main-content">
-        {activeTab === "qa" ? (
-          <QaPlayground apiUrl={apiUrl} isLive={isLive} />
-        ) : (
-          <BenchmarksTab />
-        )}
+        <QaPlayground apiUrl={apiUrl} />
       </main>
 
       {showModal && (
