@@ -1,0 +1,40 @@
+# Frontend (do not upload to backend-only repo)
+frontend/
+index.html
+styles.css
+app.js
+
+# Trained model weights & checkpoints
+backend/reader_large_ft/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Virtual environments
+backend/venv/
+venv/
+.venv/
+
+# Prepared corpus, embeddings, and cache data
+backend/data/
+*.npy
+*.mmap
+*.pkl
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Environment variables & secrets
+.env
+.env.*
+
+# Logs & temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
