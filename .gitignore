@@ -1,10 +1,16 @@
-# Frontend (do not upload to backend-only repo)
-frontend/
-index.html
-styles.css
-app.js
+# Dependencies & virtual environments
+node_modules/
+backend/venv/
+venv/
+.venv/
 
-# Trained model weights & checkpoints
+# Frontend build output & root legacy static files
+frontend/dist/
+/index.html
+/styles.css
+/app.js
+
+# Trained model weights & checkpoints (exceeds GitHub 100 MB limit)
 backend/reader_large_ft/
 *.safetensors
 *.bin
@@ -12,18 +18,8 @@ backend/reader_large_ft/
 *.pth
 *.onnx
 
-# Virtual environments
-backend/venv/
-venv/
-.venv/
-
-# Prepared corpus, embeddings, and cache data
-backend/data/
-*.npy
+# Temporary embedding files & caches
 *.mmap
-*.pkl
-
-# Python caches & build artifacts
 __pycache__/
 *.py[cod]
 *$py.class
@@ -33,7 +29,7 @@ __pycache__/
 .env
 .env.*
 
-# Logs & temporary files
+# Logs & OS files
 *.log
 *.tmp
 .DS_Store
