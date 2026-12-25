@@ -9,10 +9,13 @@ Reproduces the Kaggle notebook's exact inference pipeline:
 6. Fine-tuned reader_large_ft (XLM-RoBERTa Large) extractive QA + rank-weighted selection
 """
 
+import gc
 import json
+import logging
 import os
 import pickle
 import re
+import time
 import unicodedata
 from pathlib import Path
 from typing import List, Optional
@@ -32,6 +35,12 @@ BASE_DIR = Path(__file__).resolve().parent
 READER_DIR = Path(os.environ.get("READER_MODEL_DIR", str(BASE_DIR / "reader_large_ft")))
 DATA_DIR = Path(os.environ.get("INDICQA_DATA_DIR", str(BASE_DIR / "data")))
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+BGE_QUANTIZE_INT8 = os.environ.get("BGE_QUANTIZE_INT8", "false").lower() == "true"
+BGE_BATCH_SIZE = max(1, int(os.environ.get("BGE_BATCH_SIZE", "4")))
+
+logger = logging.getLogger("indicqa.backend")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(name)s: %(message)s")
 
 app = FastAPI(title="IndicQA Hybrid RAG API", version="1.0.0")
 app.add_middleware(
@@ -70,6 +79,7 @@ class PipelineState:
     passage_emb: Optional[np.ndarray] = None
     lang_vec = None
     lang_clf = None
+    bge_mode: str = "unloaded"
     startup_errors: List[str] = []
 
 
@@ -207,6 +217,44 @@ def startup_event():
         device=DEVICE,
         model_kwargs=rerank_kwargs,
     )
+    if DEVICE == "cuda":
+        state.bge_mode = "fp16_cuda"
+        logger.info("BGE reranker loaded: original FP16 on CUDA.")
+    elif BGE_QUANTIZE_INT8:
+        try:
+            logger.info(
+                "Applying experimental CPU INT8 dynamic quantization to BGE reranker Linear layers..."
+            )
+            state.reranker.model.eval()
+            torch.ao.quantization.quantize_dynamic(
+                state.reranker.model,
+                {torch.nn.Linear},
+                dtype=torch.qint8,
+                inplace=True,
+            )
+            gc.collect()
+            state.bge_mode = "int8_dynamic_cpu"
+            logger.info("BGE reranker active mode: QUANTIZED (CPU INT8 dynamic, Linear layers).")
+        except Exception as exc:
+            logger.warning(
+                "CPU INT8 dynamic quantization failed for BGE reranker (%s); falling back to original FP32 model.",
+                exc,
+            )
+            del state.reranker
+            gc.collect()
+            state.reranker = CrossEncoder(
+                "BAAI/bge-reranker-v2-m3",
+                max_length=512,
+                device=DEVICE,
+                model_kwargs={},
+            )
+            state.bge_mode = "fp32_cpu"
+            logger.info("BGE reranker active mode: ORIGINAL (FP32 CPU fallback).")
+    else:
+        state.bge_mode = "fp32_cpu"
+        logger.info(
+            "BGE reranker active mode: ORIGINAL (FP32 CPU). Set BGE_QUANTIZE_INT8=true to enable experimental INT8 dynamic quantization."
+        )
 
 
 @app.get("/api/health")
@@ -217,22 +265,31 @@ def health():
         "reader_model": str(READER_DIR) if state.reader is not None else None,
         "corpus_size": len(state.passages),
         "retrievers_loaded": state.dense_enc is not None and state.reranker is not None,
+        "bge_mode": state.bge_mode,
+        "bge_batch_size": BGE_BATCH_SIZE,
         "errors": state.startup_errors,
     }
 
 
 @app.post("/api/ask")
 def ask(req: AskRequest):
+    t_total_start = time.perf_counter()
+
     if state.reader is None or state.tok is None:
         raise HTTPException(
             status_code=503,
             detail=f"Reader model not loaded. Expected checkpoint at {READER_DIR}.",
         )
 
+    t_lang_start = time.perf_counter()
     pred_lang = req.language if req.language != "auto" else predict_language(req.question)
+    language_detection_ms = round((time.perf_counter() - t_lang_start) * 1000, 2)
 
     if req.custom_context:
+        t_reader_start = time.perf_counter()
         score, span = read_passage(req.question, req.custom_context)
+        xlmr_reader_ms = round((time.perf_counter() - t_reader_start) * 1000, 2)
+        total_ms = round((time.perf_counter() - t_total_start) * 1000, 2)
         return {
             "predicted_language": pred_lang,
             "answer": span,
@@ -259,6 +316,16 @@ def ask(req: AskRequest):
                 {"title": "5. XLM-R Large Reader", "detail": "Direct context read", "status": "done"},
                 {"title": "6. Rank Selection", "detail": "Single passage", "status": "done"},
             ],
+            "stage_timings_ms": {
+                "language_detection_ms": language_detection_ms,
+                "bm25_retrieval_ms": 0.0,
+                "dense_retrieval_ms": 0.0,
+                "rrf_fusion_ms": 0.0,
+                "bge_reranking_ms": 0.0,
+                "xlmr_reader_ms": xlmr_reader_ms,
+                "total_ms": total_ms,
+            },
+            "total_ms": total_ms,
         }
 
     if not state.passages or state.passage_emb is None or state.bm25 is None:
@@ -277,12 +344,18 @@ def ask(req: AskRequest):
 
     topn = 30
     rankings = []
+
+    bm25_retrieval_ms = 0.0
     if req.retrieval_mode in ("bm25", "hybrid"):
+        t_bm25_start = time.perf_counter()
         s = np.where(allow, state.bm25.get_scores(tokenize_bm25(req.question)), -1e9)
         idx = np.argsort(-s)[:topn]
         rankings.append(idx[allow[idx]])
+        bm25_retrieval_ms = round((time.perf_counter() - t_bm25_start) * 1000, 2)
 
+    dense_retrieval_ms = 0.0
     if req.retrieval_mode in ("dense", "hybrid"):
+        t_dense_start = time.perf_counter()
         q_emb = state.dense_enc.encode(
             ["query: " + req.question], normalize_embeddings=True, show_progress_bar=False
         )
@@ -290,7 +363,9 @@ def ask(req: AskRequest):
         s = np.where(allow, dense_scores, -1e9)
         idx = np.argsort(-s)[:topn]
         rankings.append(idx[allow[idx]])
+        dense_retrieval_ms = round((time.perf_counter() - t_dense_start) * 1000, 2)
 
+    t_rrf_start = time.perf_counter()
     rrf = {}
     for r_list in rankings:
         for rank, idx in enumerate(r_list):
@@ -298,14 +373,22 @@ def ask(req: AskRequest):
 
     cands = [i for i, _ in sorted(rrf.items(), key=lambda x: -x[1])][:topn]
     bge_scores = [None] * len(cands)
+    rrf_fusion_ms = round((time.perf_counter() - t_rrf_start) * 1000, 2)
 
+    bge_reranking_ms = 0.0
     if req.rerank and state.reranker is not None and cands:
+        t_rerank_start = time.perf_counter()
         pairs = [(req.question, state.passages[i]) for i in cands]
-        sc = state.reranker.predict(pairs, batch_size=32, show_progress_bar=False)
+        with torch.inference_mode():
+            sc = state.reranker.predict(
+                pairs, batch_size=BGE_BATCH_SIZE, show_progress_bar=False
+            )
         order = np.argsort(-np.array(sc))
         cands = [cands[j] for j in order]
         bge_scores = [float(sc[j]) for j in order]
+        bge_reranking_ms = round((time.perf_counter() - t_rerank_start) * 1000, 2)
 
+    t_reader_start = time.perf_counter()
     top_k = cands[: req.k_read]
     passage_results = []
     best_final, best_idx = -1.0, 0
@@ -329,12 +412,15 @@ def ask(req: AskRequest):
                 "selected": False,
             }
         )
+    xlmr_reader_ms = round((time.perf_counter() - t_reader_start) * 1000, 2)
 
     if passage_results:
         passage_results[best_idx]["selected"] = True
         winner = passage_results[best_idx]
     else:
         winner = {"answer_span": "", "final_score": 0.0, "reader_score": 0.0, "rank": 1}
+
+    total_ms = round((time.perf_counter() - t_total_start) * 1000, 2)
 
     return {
         "predicted_language": pred_lang,
@@ -351,6 +437,16 @@ def ask(req: AskRequest):
             {"title": "5. XLM-R Large Reader", "detail": f"k_read = {req.k_read}", "status": "done"},
             {"title": "6. Rank Selection", "detail": f"alpha = {req.alpha:.1f}", "status": "done"},
         ],
+        "stage_timings_ms": {
+            "language_detection_ms": language_detection_ms,
+            "bm25_retrieval_ms": bm25_retrieval_ms,
+            "dense_retrieval_ms": dense_retrieval_ms,
+            "rrf_fusion_ms": rrf_fusion_ms,
+            "bge_reranking_ms": bge_reranking_ms,
+            "xlmr_reader_ms": xlmr_reader_ms,
+            "total_ms": total_ms,
+        },
+        "total_ms": total_ms,
     }
 
 
